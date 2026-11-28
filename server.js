@@ -615,15 +615,16 @@ async function syncProductReviewStats(productId) {
 
   const PRODUCT_LIST_SELECT = 'id,name,description,price,cost_price,compare_price,image_url,image,images,category,subcategory,sizes,colors,material,brand,sku,icon,gradient,video_url,care_instructions,fit_info,stock,stock_count,sold_count,review_count,is_featured,is_new,is_best_seller,is_trending,status,created_at';
 
-  async function getDefaultProductsPage(pageNum, limitNum, sortKey) {
+  async function getDefaultProductsPage(pageNum, limitNum, sortKey, filterStatus) {
     const start = (pageNum - 1) * limitNum;
-    return cachedProductList('list:' + pageNum + ':' + limitNum + ':' + sortKey, async function() {
-      let result = await supabase.from('products')
-        .select(PRODUCT_LIST_SELECT, { count: 'exact' })
-        .eq('status', 'active')
+    const load = async function() {
+      let query = supabase.from('products')
+        .select(PRODUCT_LIST_SELECT, { count: 'exact' });
+      if (filterStatus) query = query.eq('status', 'active');
+      let result = await query
         .order('created_at', { ascending: false, nullsFirst: false })
         .range(start, start + limitNum - 1);
-      if (result.error && result.error.message && result.error.message.includes('does not exist')) {
+      if (filterStatus && result.error && result.error.message && result.error.message.includes('does not exist')) {
         result = await supabase.from('products')
           .select(PRODUCT_LIST_SELECT, { count: 'exact' })
           .order('created_at', { ascending: false, nullsFirst: false })
@@ -632,18 +633,25 @@ async function syncProductReviewStats(productId) {
       if (result.error) throw result.error;
       await attachProductRatings(result.data || []);
       return result;
-    });
+    };
+    if (!filterStatus) return load();
+    return cachedProductList('list:' + pageNum + ':' + limitNum + ':' + sortKey, load);
   }
 
   app.get('/api/products', async (req, res) => {
     try {
       const { category, sort, search, min_price, max_price, brand, color, size, material, page, limit } = req.query;
+      const hasPage = page !== undefined && page !== null && String(page).trim() !== '';
+      const hasLimit = limit !== undefined && limit !== null && String(limit).trim() !== '';
+      const parsedLimit = parseInt(limit, 10);
       const pageNum = Math.max(1, parseInt(page, 10) || 1);
-      const limitNum = Math.min(48, Math.max(1, parseInt(limit, 10) || 0));
-      const wantsPagination = limitNum > 0;
+      const limitNum = Math.min(48, Math.max(1, hasLimit && !isNaN(parsedLimit) ? parsedLimit : 48));
+      const wantsPagination = hasPage || hasLimit;
+      const adminRequest = isAdminRequest(req);
+      const cacheControl = adminRequest ? 'private, no-store' : 'public, max-age=30, stale-while-revalidate=120';
 
       function applyCommonFilters(q, includeStatus) {
-        if (includeStatus) q = q.eq('status', 'active');
+        if (includeStatus && !adminRequest) q = q.eq('status', 'active');
         if (category && category !== 'all') {
           const cats = String(category).split(',').map(c => c.trim()).filter(Boolean);
           q = cats.length > 1 ? q.in('category', cats) : q.eq('category', category);
@@ -673,6 +681,7 @@ async function syncProductReviewStats(productId) {
 
       async function fetchSearchFallback(options) {
         let q = supabase.from('products').select(PRODUCT_LIST_SELECT);
+        if (!adminRequest) q = q.eq('status', 'active');
         if (category && category !== 'all') {
           const cats = String(category).split(',').map(c => c.trim()).filter(Boolean);
           q = cats.length > 1 ? q.in('category', cats) : q.eq('category', category);
@@ -684,8 +693,8 @@ async function syncProductReviewStats(productId) {
       }
 
       async function fetchWithFallback(options) {
-        const result = await fetchProducts(true, options);
-        if (result.error && result.error.message && result.error.message.includes('does not exist')) {
+        const result = await fetchProducts(!adminRequest, options);
+        if (!adminRequest && result.error && result.error.message && result.error.message.includes('does not exist')) {
           const fallback = await fetchProducts(false, options);
           if (fallback.error) throw fallback.error;
           return fallback;
@@ -718,13 +727,13 @@ async function syncProductReviewStats(productId) {
         const cacheableList = wantsPagination && !category && !brand && !material && !search &&
           !color && !size && !min_price && !max_price && (!sort || sort === 'newest');
         const result = cacheableList
-          ? await getDefaultProductsPage(pageNum, limitNum, sort || '')
+          ? await getDefaultProductsPage(pageNum, limitNum, sort || '', !adminRequest)
           : await buildFastResult();
         const products = result.data || [];
 
         if (wantsPagination) {
           const total = typeof result.count === 'number' ? result.count : products.length;
-          res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+          res.set('Cache-Control', cacheControl);
           return res.json({
             items: products,
             total: total,
@@ -735,7 +744,7 @@ async function syncProductReviewStats(productId) {
         }
 
         if (!category && !brand && !material && !search && !color && !size && !min_price && !max_price && !sort) {
-          res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+          res.set('Cache-Control', cacheControl);
         }
         return res.json(products);
       }
@@ -760,12 +769,12 @@ async function syncProductReviewStats(productId) {
       if (wantsPagination) {
         const start = (pageNum - 1) * limitNum;
         const paged = products.slice(start, start + limitNum);
-        res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+        res.set('Cache-Control', cacheControl);
         return res.json({ items: paged, total, page: pageNum, limit: limitNum, hasMore: start + paged.length < total });
       }
 
       if (!category && !brand && !material && !search && !color && !size && !min_price && !max_price && !sort) {
-        res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+        res.set('Cache-Control', cacheControl);
       }
       res.json(products);
     } catch (err) {
